@@ -14,17 +14,40 @@ public class Main {
 
     private static Path currentDirectory = Paths.get("").toAbsolutePath().normalize();
 
+    private static final List<Job> jobs = new ArrayList<>();
+
+    private static class Job {
+        private final int jobNumber;
+        private final Process process;
+        private final String command;
+
+        Job(int jobNumber, Process process, String command) {
+            this.jobNumber = jobNumber;
+            this.process = process;
+            this.command = command;
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         BufferedReader reader = new BufferedReader(new InputStreamReader(System.in));
 
         while (true) {
+            /*
+             * Before showing a new prompt, display and remove
+             * any background jobs that have completed.
+             */
+            reapCompletedJobsBeforePrompt();
+
             System.out.print("$ ");
+            System.out.flush();
 
             String input = reader.readLine();
 
             if (input == null) {
                 break;
             }
+
+            String originalCommand = input.trim();
 
             List<String> commandParts = parseCommandLine(input);
 
@@ -40,48 +63,58 @@ public class Main {
 
             List<String> actualCommandParts = new ArrayList<>();
 
+            /*
+             * Find and remove redirection operators.
+             */
             for (int i = 0; i < commandParts.size(); i++) {
                 String token = commandParts.get(i);
 
-                // Overwrite standard output
                 if (token.equals(">") || token.equals("1>")) {
                     if (i + 1 < commandParts.size()) {
                         stdoutFile = commandParts.get(++i);
                         appendStdout = false;
                     }
-                }
 
-                // Append standard output
-                else if (token.equals(">>") || token.equals("1>>")) {
+                } else if (token.equals(">>")
+                        || token.equals("1>>")) {
+
                     if (i + 1 < commandParts.size()) {
                         stdoutFile = commandParts.get(++i);
                         appendStdout = true;
                     }
-                }
 
-                // Overwrite standard error
-                else if (token.equals("2>")) {
+                } else if (token.equals("2>")) {
                     if (i + 1 < commandParts.size()) {
                         stderrFile = commandParts.get(++i);
                         appendStderr = false;
                     }
-                }
 
-                // Append standard error
-                else if (token.equals("2>>")) {
+                } else if (token.equals("2>>")) {
                     if (i + 1 < commandParts.size()) {
                         stderrFile = commandParts.get(++i);
                         appendStderr = true;
                     }
-                }
 
-                // Normal command or argument
-                else {
+                } else {
                     actualCommandParts.add(token);
                 }
             }
 
             commandParts = actualCommandParts;
+
+            /*
+             * A final & means background execution.
+             */
+            boolean runInBackground = false;
+
+            if (!commandParts.isEmpty()
+                    && commandParts
+                            .get(commandParts.size() - 1)
+                            .equals("&")) {
+
+                runInBackground = true;
+                commandParts.remove(commandParts.size() - 1);
+            }
 
             if (commandParts.isEmpty()) {
                 continue;
@@ -90,9 +123,8 @@ public class Main {
             String command = commandParts.get(0);
 
             /*
-             * Builtins do not create child processes.
-             * Ensure the redirected stderr file is handled even
-             * when the builtin produces no error.
+             * Builtins run inside the Java process, so handle
+             * stderr redirection manually.
              */
             if (isBuiltin(command) && stderrFile != null) {
                 if (appendStderr) {
@@ -134,13 +166,20 @@ public class Main {
                             appendStdout);
                 }
 
+            } else if (command.equals("jobs")) {
+                handleJobs(
+                        stdoutFile,
+                        appendStdout);
+
             } else {
                 runExternalCommand(
                         commandParts,
                         stdoutFile,
                         appendStdout,
                         stderrFile,
-                        appendStderr);
+                        appendStderr,
+                        runInBackground,
+                        originalCommand);
             }
         }
     }
@@ -156,7 +195,9 @@ public class Main {
         for (int i = 0; i < input.length(); i++) {
             char ch = input.charAt(i);
 
-            // Inside single quotes, everything is literal
+            /*
+             * Inside single quotes, everything is literal.
+             */
             if (insideSingleQuotes) {
                 if (ch == '\'') {
                     insideSingleQuotes = false;
@@ -168,7 +209,9 @@ public class Main {
                 continue;
             }
 
-            // Handle double quotes
+            /*
+             * Handle double quotes.
+             */
             if (insideDoubleQuotes) {
                 if (ch == '"') {
                     insideDoubleQuotes = false;
@@ -178,12 +221,10 @@ public class Main {
                     if (i + 1 < input.length()) {
                         char next = input.charAt(i + 1);
 
-                        // Inside double quotes, \" and \\ are escaped
                         if (next == '"' || next == '\\') {
                             currentArgument.append(next);
                             i++;
                         } else {
-                            // Preserve backslash for other characters
                             currentArgument.append('\\');
                         }
                     } else {
@@ -200,7 +241,9 @@ public class Main {
                 continue;
             }
 
-            // Outside quotes
+            /*
+             * Outside quotes.
+             */
             if (ch == '\'') {
                 insideSingleQuotes = true;
                 argumentStarted = true;
@@ -210,7 +253,6 @@ public class Main {
                 argumentStarted = true;
 
             } else if (ch == '\\') {
-                // Outside quotes, backslash escapes any next character
                 if (i + 1 < input.length()) {
                     currentArgument.append(input.charAt(i + 1));
                     i++;
@@ -254,6 +296,194 @@ public class Main {
         }
 
         writeOutput(output, stdoutFile, appendStdout);
+    }
+
+    private static void handleJobs(
+            String stdoutFile,
+            boolean appendStdout) throws IOException {
+
+        if (jobs.isEmpty()) {
+            if (stdoutFile != null) {
+                if (appendStdout) {
+                    ensureFileExists(stdoutFile);
+                } else {
+                    truncateFile(stdoutFile);
+                }
+            }
+
+            return;
+        }
+
+        Job currentJob = jobs.get(jobs.size() - 1);
+
+        Job previousJob = jobs.size() >= 2
+                ? jobs.get(jobs.size() - 2)
+                : null;
+
+        /*
+         * Display jobs in numerical order, even when a recycled
+         * number was assigned to a newly started job.
+         */
+        List<Job> jobsToDisplay = new ArrayList<>(jobs);
+
+        jobsToDisplay.sort(
+                (first, second) -> Integer.compare(
+                        first.jobNumber,
+                        second.jobNumber));
+
+        StringBuilder output = new StringBuilder();
+        List<Job> completedJobs = new ArrayList<>();
+
+        for (int i = 0; i < jobsToDisplay.size(); i++) {
+            Job job = jobsToDisplay.get(i);
+
+            String marker = getJobMarker(job, currentJob, previousJob);
+
+            boolean running = job.process.isAlive();
+
+            String status;
+            String displayedCommand;
+
+            if (running) {
+                status = "Running";
+                displayedCommand = job.command;
+            } else {
+                status = "Done";
+                displayedCommand = removeTrailingAmpersand(job.command);
+
+                reapProcess(job.process);
+                completedJobs.add(job);
+            }
+
+            output.append(
+                    String.format(
+                            "[%d]%s  %-24s%s",
+                            job.jobNumber,
+                            marker,
+                            status,
+                            displayedCommand));
+
+            if (i < jobsToDisplay.size() - 1) {
+                output.append(System.lineSeparator());
+            }
+        }
+
+        writeOutput(
+                output.toString(),
+                stdoutFile,
+                appendStdout);
+
+        /*
+         * Completed jobs are displayed once, then removed.
+         * Their job numbers can now be reused.
+         */
+        jobs.removeAll(completedJobs);
+    }
+
+    private static void reapCompletedJobsBeforePrompt() {
+        if (jobs.isEmpty()) {
+            return;
+        }
+
+        Job currentJob = jobs.get(jobs.size() - 1);
+
+        Job previousJob = jobs.size() >= 2
+                ? jobs.get(jobs.size() - 2)
+                : null;
+
+        List<Job> jobsToCheck = new ArrayList<>(jobs);
+
+        jobsToCheck.sort(
+                (first, second) -> Integer.compare(
+                        first.jobNumber,
+                        second.jobNumber));
+
+        List<Job> completedJobs = new ArrayList<>();
+
+        for (Job job : jobsToCheck) {
+            if (!job.process.isAlive()) {
+                String marker = getJobMarker(
+                        job,
+                        currentJob,
+                        previousJob);
+
+                reapProcess(job.process);
+
+                String displayedCommand = removeTrailingAmpersand(job.command);
+
+                System.out.printf(
+                        "[%d]%s  %-24s%s%n",
+                        job.jobNumber,
+                        marker,
+                        "Done",
+                        displayedCommand);
+
+                completedJobs.add(job);
+            }
+        }
+
+        /*
+         * Removing completed jobs makes their job numbers
+         * available for reuse.
+         */
+        jobs.removeAll(completedJobs);
+    }
+
+    private static String getJobMarker(
+            Job job,
+            Job currentJob,
+            Job previousJob) {
+        if (job == currentJob) {
+            return "+";
+        }
+
+        if (job == previousJob) {
+            return "-";
+        }
+
+        return " ";
+    }
+
+    /*
+     * Find the smallest positive integer that is not currently
+     * used by a job.
+     *
+     * Example:
+     * Existing jobs: 1 and 3
+     * Returned number: 2
+     */
+    private static int getSmallestAvailableJobNumber() {
+        int candidate = 1;
+
+        while (true) {
+            boolean alreadyUsed = false;
+
+            for (Job job : jobs) {
+                if (job.jobNumber == candidate) {
+                    alreadyUsed = true;
+                    break;
+                }
+            }
+
+            if (!alreadyUsed) {
+                return candidate;
+            }
+
+            candidate++;
+        }
+    }
+
+    private static void reapProcess(Process process) {
+        try {
+            process.waitFor();
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static String removeTrailingAmpersand(
+            String command) {
+        return command.replaceFirst("\\s*&\\s*$", "");
     }
 
     private static void changeDirectory(
@@ -332,13 +562,15 @@ public class Main {
                 || command.equals("exit")
                 || command.equals("type")
                 || command.equals("pwd")
-                || command.equals("cd");
+                || command.equals("cd")
+                || command.equals("jobs");
     }
 
     private static String findExecutable(String command) {
         String pathEnvironment = System.getenv("PATH");
 
-        if (pathEnvironment == null || pathEnvironment.isEmpty()) {
+        if (pathEnvironment == null
+                || pathEnvironment.isEmpty()) {
             return null;
         }
 
@@ -347,7 +579,8 @@ public class Main {
         for (String directory : directories) {
             File executable = new File(directory, command);
 
-            if (executable.isFile() && executable.canExecute()) {
+            if (executable.isFile()
+                    && executable.canExecute()) {
                 return executable.getPath();
             }
         }
@@ -362,7 +595,9 @@ public class Main {
             return path.normalize();
         }
 
-        return currentDirectory.resolve(path).normalize();
+        return currentDirectory
+                .resolve(path)
+                .normalize();
     }
 
     private static void truncateFile(
@@ -456,7 +691,9 @@ public class Main {
             String stdoutFile,
             boolean appendStdout,
             String stderrFile,
-            boolean appendStderr) throws Exception {
+            boolean appendStderr,
+            boolean runInBackground,
+            String originalCommand) throws Exception {
 
         String programName = commandParts.get(0);
 
@@ -470,37 +707,46 @@ public class Main {
 
         ProcessBuilder processBuilder = new ProcessBuilder(commandParts);
 
-        processBuilder.directory(currentDirectory.toFile());
+        processBuilder.directory(
+                currentDirectory.toFile());
 
         processBuilder.redirectInput(
                 ProcessBuilder.Redirect.INHERIT);
 
-        // Standard output handling
+        /*
+         * Standard output handling.
+         */
         if (stdoutFile != null) {
             File outputFile = resolvePath(stdoutFile).toFile();
 
             if (appendStdout) {
                 processBuilder.redirectOutput(
-                        ProcessBuilder.Redirect.appendTo(outputFile));
+                        ProcessBuilder.Redirect.appendTo(
+                                outputFile));
             } else {
                 processBuilder.redirectOutput(
-                        ProcessBuilder.Redirect.to(outputFile));
+                        ProcessBuilder.Redirect.to(
+                                outputFile));
             }
         } else {
             processBuilder.redirectOutput(
                     ProcessBuilder.Redirect.INHERIT);
         }
 
-        // Standard error handling
+        /*
+         * Standard error handling.
+         */
         if (stderrFile != null) {
             File errorFile = resolvePath(stderrFile).toFile();
 
             if (appendStderr) {
                 processBuilder.redirectError(
-                        ProcessBuilder.Redirect.appendTo(errorFile));
+                        ProcessBuilder.Redirect.appendTo(
+                                errorFile));
             } else {
                 processBuilder.redirectError(
-                        ProcessBuilder.Redirect.to(errorFile));
+                        ProcessBuilder.Redirect.to(
+                                errorFile));
             }
         } else {
             processBuilder.redirectError(
@@ -508,6 +754,25 @@ public class Main {
         }
 
         Process process = processBuilder.start();
-        process.waitFor();
+
+        if (runInBackground) {
+            /*
+             * Recycle the smallest currently unused job number.
+             */
+            int jobNumber = getSmallestAvailableJobNumber();
+
+            jobs.add(
+                    new Job(
+                            jobNumber,
+                            process,
+                            originalCommand));
+
+            System.out.println(
+                    "[" + jobNumber + "] "
+                            + process.pid());
+
+        } else {
+            process.waitFor();
+        }
     }
 }
