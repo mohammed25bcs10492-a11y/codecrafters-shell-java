@@ -17,108 +17,224 @@ public class Main {
         while (true) {
             System.out.print("$ ");
 
-            String command = reader.readLine();
+            String input = reader.readLine();
 
-            if (command == null) {
+            if (input == null) {
                 break;
             }
 
-            if (command.equals("exit") || command.equals("exit 0")) {
+            List<String> commandParts = parseCommandLine(input);
+
+            if (commandParts.isEmpty()) {
+                continue;
+            }
+
+            String command = commandParts.get(0);
+
+            if (command.equals("exit")) {
                 break;
             }
 
             if (command.equals("echo")) {
-                System.out.println();
-            } else if (command.startsWith("echo ")) {
-                System.out.println(command.substring(5));
+                handleEcho(commandParts);
             } else if (command.equals("pwd")) {
                 System.out.println(currentDirectory);
-            } else if (command.startsWith("cd ")) {
-                changeDirectory(command.substring(3));
-            } else if (command.startsWith("type ")) {
-                handleType(command.substring(5).trim());
+            } else if (command.equals("cd")) {
+                if (commandParts.size() >= 2) {
+                    changeDirectory(commandParts.get(1));
+                }
+            } else if (command.equals("type")) {
+                if (commandParts.size() >= 2) {
+                    handleType(commandParts.get(1));
+                }
             } else {
-                runExternalCommand(command);
+                runExternalCommand(commandParts);
             }
         }
     }
 
+    private static List<String> parseCommandLine(String input) {
+        List<String> arguments = new ArrayList<>();
+        StringBuilder currentArgument = new StringBuilder();
+
+        boolean insideSingleQuotes = false;
+        boolean insideDoubleQuotes = false;
+        boolean argumentStarted = false;
+
+        for (int i = 0; i < input.length(); i++) {
+            char ch = input.charAt(i);
+
+            // Everything is literal inside single quotes
+            if (insideSingleQuotes) {
+                if (ch == '\'') {
+                    insideSingleQuotes = false;
+                } else {
+                    currentArgument.append(ch);
+                }
+
+                argumentStarted = true;
+                continue;
+            }
+
+            // Special backslash behavior inside double quotes
+            if (insideDoubleQuotes) {
+                if (ch == '"') {
+                    insideDoubleQuotes = false;
+                    argumentStarted = true;
+                } else if (ch == '\\') {
+                    if (i + 1 < input.length()) {
+                        char next = input.charAt(i + 1);
+
+                        // Inside double quotes, only \" and \\ are escaped
+                        if (next == '"' || next == '\\') {
+                            currentArgument.append(next);
+                            i++;
+                        } else {
+                            // For other characters, preserve the backslash
+                            currentArgument.append('\\');
+                        }
+                    } else {
+                        currentArgument.append('\\');
+                    }
+
+                    argumentStarted = true;
+                } else {
+                    currentArgument.append(ch);
+                    argumentStarted = true;
+                }
+
+                continue;
+            }
+
+            // Outside quotes
+            if (ch == '\'') {
+                insideSingleQuotes = true;
+                argumentStarted = true;
+            } else if (ch == '"') {
+                insideDoubleQuotes = true;
+                argumentStarted = true;
+            } else if (ch == '\\') {
+                // Outside quotes, backslash escapes any next character
+                if (i + 1 < input.length()) {
+                    currentArgument.append(input.charAt(i + 1));
+                    i++;
+                } else {
+                    currentArgument.append('\\');
+                }
+
+                argumentStarted = true;
+            } else if (Character.isWhitespace(ch)) {
+                if (argumentStarted) {
+                    arguments.add(currentArgument.toString());
+                    currentArgument.setLength(0);
+                    argumentStarted = false;
+                }
+            } else {
+                currentArgument.append(ch);
+                argumentStarted = true;
+            }
+        }
+
+        if (argumentStarted) {
+            arguments.add(currentArgument.toString());
+        }
+
+        return arguments;
+    }
+
+    private static void handleEcho(List<String> commandParts) {
+        if (commandParts.size() == 1) {
+            System.out.println();
+            return;
+        }
+
+        System.out.println(
+                String.join(" ", commandParts.subList(1, commandParts.size())));
+    }
+
     private static void changeDirectory(String directory) {
-        Path newDirectory = Paths.get(directory).normalize();
+        Path newDirectory;
+
+        if (directory.equals("~")) {
+            String home = System.getenv("HOME");
+
+            if (home == null || home.isEmpty()) {
+                System.out.println("cd: ~: No such file or directory");
+                return;
+            }
+
+            newDirectory = Paths.get(home);
+        } else {
+            Path requestedPath = Paths.get(directory);
+
+            if (requestedPath.isAbsolute()) {
+                newDirectory = requestedPath;
+            } else {
+                newDirectory = currentDirectory.resolve(requestedPath);
+            }
+        }
+
+        newDirectory = newDirectory.toAbsolutePath().normalize();
 
         if (Files.isDirectory(newDirectory)) {
-            currentDirectory = newDirectory.toAbsolutePath().normalize();
+            currentDirectory = newDirectory;
         } else {
             System.out.println(
                     "cd: " + directory + ": No such file or directory");
         }
     }
 
-    private static void handleType(String cmd) {
-        if (isBuiltin(cmd)) {
-            System.out.println(cmd + " is a shell builtin");
+    private static void handleType(String command) {
+        if (isBuiltin(command)) {
+            System.out.println(command + " is a shell builtin");
             return;
         }
 
-        String path = findExecutable(cmd);
+        String executablePath = findExecutable(command);
 
-        if (path != null) {
-            System.out.println(cmd + " is " + path);
+        if (executablePath != null) {
+            System.out.println(command + " is " + executablePath);
         } else {
-            System.out.println(cmd + ": not found");
+            System.out.println(command + ": not found");
         }
     }
 
-    private static boolean isBuiltin(String cmd) {
-        return cmd.equals("echo")
-                || cmd.equals("exit")
-                || cmd.equals("type")
-                || cmd.equals("pwd")
-                || cmd.equals("cd");
+    private static boolean isBuiltin(String command) {
+        return command.equals("echo")
+                || command.equals("exit")
+                || command.equals("type")
+                || command.equals("pwd")
+                || command.equals("cd");
     }
 
-    private static String findExecutable(String cmd) {
-        String pathEnv = System.getenv("PATH");
+    private static String findExecutable(String command) {
+        String pathEnvironment = System.getenv("PATH");
 
-        if (pathEnv == null || pathEnv.isEmpty()) {
+        if (pathEnvironment == null || pathEnvironment.isEmpty()) {
             return null;
         }
 
-        String[] directories = pathEnv.split(File.pathSeparator);
+        String[] directories = pathEnvironment.split(File.pathSeparator);
 
         for (String directory : directories) {
-            File file = new File(directory, cmd);
+            File executable = new File(directory, command);
 
-            if (file.isFile() && file.canExecute()) {
-                return file.getPath();
+            if (executable.isFile() && executable.canExecute()) {
+                return executable.getPath();
             }
         }
 
         return null;
     }
 
-    private static void runExternalCommand(String command) throws Exception {
-        String trimmedCommand = command.trim();
+    private static void runExternalCommand(
+            List<String> commandParts) throws Exception {
 
-        if (trimmedCommand.isEmpty()) {
-            return;
-        }
+        String programName = commandParts.get(0);
 
-        String[] parts = trimmedCommand.split("\\s+");
-        String programName = parts[0];
-
-        String executablePath = findExecutable(programName);
-
-        if (executablePath == null) {
+        if (findExecutable(programName) == null) {
             System.out.println(programName + ": command not found");
             return;
-        }
-
-        List<String> commandParts = new ArrayList<>();
-        commandParts.add(executablePath);
-
-        for (int i = 1; i < parts.length; i++) {
-            commandParts.add(parts[i]);
         }
 
         ProcessBuilder processBuilder = new ProcessBuilder(commandParts);
