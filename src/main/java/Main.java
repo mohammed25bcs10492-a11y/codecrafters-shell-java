@@ -1,10 +1,15 @@
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.InputStreamReader;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 
 public class Main {
+
+    // Current working directory of our shell
+    private static Path currentDirectory = Paths.get("").toAbsolutePath().normalize();
 
     public static void main(String[] args) throws Exception {
         BufferedReader reader = new BufferedReader(new InputStreamReader(System.in));
@@ -26,6 +31,8 @@ public class Main {
                 System.out.println();
             } else if (command.startsWith("echo ")) {
                 System.out.println(command.substring(5));
+            } else if (command.equals("pwd")) {
+                System.out.println(currentDirectory);
             } else if (command.startsWith("type ")) {
                 String cmd = command.substring(5).trim();
 
@@ -47,7 +54,10 @@ public class Main {
     }
 
     private static boolean isBuiltin(String cmd) {
-        return cmd.equals("echo") || cmd.equals("exit") || cmd.equals("type");
+        return cmd.equals("echo")
+                || cmd.equals("exit")
+                || cmd.equals("type")
+                || cmd.equals("pwd");
     }
 
     private static String findExecutable(String cmd) {
@@ -59,8 +69,8 @@ public class Main {
 
         String[] directories = pathEnv.split(File.pathSeparator);
 
-        for (String dir : directories) {
-            File file = new File(dir, cmd);
+        for (String directory : directories) {
+            File file = new File(directory, cmd);
 
             if (file.exists() && file.isFile() && file.canExecute()) {
                 return file.getPath();
@@ -78,9 +88,8 @@ public class Main {
         }
 
         String programName = parts[0];
-        String executablePath = findExecutable(programName);
 
-        if (executablePath == null) {
+        if (findExecutable(programName) == null) {
             System.out.println(programName + ": command not found");
             return;
         }
@@ -92,6 +101,9 @@ public class Main {
         }
 
         ProcessBuilder processBuilder = new ProcessBuilder(commandParts);
+
+        // Run external programs from the shell's current directory
+        processBuilder.directory(currentDirectory.toFile());
         processBuilder.inheritIO();
 
         Process process = processBuilder.start();
